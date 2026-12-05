@@ -49,14 +49,18 @@ public class BookingFragment extends BaseFragment {
 
         TextView error = v(R.id.error);
         v(R.id.btn_submit).setOnClickListener(b -> {
-            String e = Store.bookViewing(roomId, date, slot, Ui.text(v(R.id.phone)), Ui.text(v(R.id.note)));
-            if (e == null) {
-                toast(getString(R.string.s_da_gui_yeu_cau_trang_thai_cho_xac_nhan));
-                pop();
-                push(new ViewingsFragment());
-            } else {
-                Ui.show(error, e);
-            }
+            b.setEnabled(false);
+            Store.bookViewing(roomId, date, slot, Ui.text(v(R.id.phone)), Ui.text(v(R.id.note)), e -> {
+                b.setEnabled(true);
+                if (!isAdded()) return;
+                if (e == null) {
+                    toast(getString(R.string.s_da_gui_yeu_cau_trang_thai_cho_xac_nhan));
+                    pop();
+                    push(new ViewingsFragment());
+                } else {
+                    Ui.show(error, e);
+                }
+            });
         });
     }
 }

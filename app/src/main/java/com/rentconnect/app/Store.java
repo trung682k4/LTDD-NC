@@ -4,6 +4,7 @@ import android.content.Context;
 import android.content.SharedPreferences;
 
 import com.google.gson.Gson;
+import com.google.gson.reflect.TypeToken;
 import com.rentconnect.app.model.AppState;
 import com.rentconnect.app.model.Contract;
 import com.rentconnect.app.model.ContractStatus;
@@ -22,34 +23,37 @@ import com.rentconnect.app.model.TicketStatus;
 import com.rentconnect.app.model.User;
 import com.rentconnect.app.model.Viewing;
 import com.rentconnect.app.model.ViewingStatus;
+import com.rentconnect.app.net.ApiClient;
+import com.rentconnect.app.net.TokenStore;
+import com.rentconnect.app.net.Uploads;
 
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import java.security.SecureRandom;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Consumer;
+
+import retrofit2.Call;
 
 /**
- * Kho dữ liệu trung tâm + toàn bộ nghiệp vụ P01–P09.
- * Dữ liệu lưu cục bộ (Local Storage) đã mã hóa AES-GCM; ứng dụng chạy được hoàn toàn ngoại tuyến.
- * Phần "máy chủ" (đồng bộ, định tuyến tin nhắn, thông báo) được mô phỏng trong cùng thiết bị.
- *
- * <p>Thay cho {@code mutableStateOf} của Compose: UI đăng ký {@link Listener} (thường ở onStart,
- * hủy ở onStop) để được gọi lại mỗi khi dữ liệu thay đổi. Mọi hàm nên gọi trên main thread.
+ * Kho dữ liệu phía app: giữ snapshot (cache) tải từ Back-End qua GET /api/sync.
+ * Hàm đọc chạy đồng bộ trên cache; hàm ghi gọi API (bất đồng bộ) rồi tải lại snapshot.
+ * Nghiệp vụ và kiểm tra quyền nằm ở server (RentConnect.Api).
  */
 public final class Store {
     private Store() {
@@ -58,17 +62,6 @@ public final class Store {
     /** Được gọi sau mỗi lần dữ liệu / trạng thái đăng nhập / trạng thái mạng thay đổi. */
     public interface Listener {
         void onStoreChanged();
-    }
-
-    /** Kết quả tạo phiếu sự cố (thay cho Pair&lt;String?, String?&gt; của Kotlin). */
-    public static final class TicketResult {
-        public final String error;     // null nếu thành công
-        public final String ticketId;  // null nếu lỗi
-
-        TicketResult(String error, String ticketId) {
-            this.error = error;
-            this.ticketId = ticketId;
-        }
     }
 
     /** Bộ lọc tìm phòng (P03). */
@@ -91,9 +84,12 @@ public final class Store {
     private static boolean netOnline = true;
     private static boolean forceOffline = false;
 
-    /** Mã OTP của lần đăng ký đang chờ (hiển thị ở chế độ demo vì chưa có dịch vụ gửi email/SMS). */
+    /** Mã OTP demo (server chỉ trả OTP ở môi trường Development). */
     private static String lastOtp = "";
-    private static User pendingReg = null;
+    private static String pendingContact = null;
+
+    private static String lastSnapshot = "";
+    private static Consumer<String> errorHandler;
 
     // ---------- listener ----------
     public static void addListener(Listener l) {
@@ -106,6 +102,11 @@ public final class Store {
 
     private static void fireChanged() {
         for (Listener l : listeners) l.onStoreChanged();
+    }
+
+    /** Hàm void cũ (markPaid, sendMessage, …) báo lỗi qua handler này (MainActivity gán để hiện Toast). */
+    public static void setErrorHandler(Consumer<String> h) {
+        errorHandler = h;
     }
 
     // ---------- trạng thái truy cập ----------
@@ -143,45 +144,55 @@ public final class Store {
         return netOnline && !forceOffline;
     }
 
-    // ---------- khởi tạo / lưu trữ ----------
+    // ---------- khởi tạo / đồng bộ ----------
     public static void init(Context ctx) {
         appCtx = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
-        File f = new File(appCtx.getFilesDir(), "state.enc");
-        AppState loaded = null;
-        if (f.exists()) {
-            try {
-                String json = new String(Crypto.decrypt(Files.readAllBytes(f.toPath())), StandardCharsets.UTF_8);
-                loaded = gson.fromJson(json, AppState.class);
-            } catch (Exception e) {
-                loaded = null;
+        ApiClient.init(appCtx);
+        ApiClient.onUnauthorized = () -> {
+            currentUserId = null;
+            state = new AppState();
+            lastSnapshot = "";
+            fireChanged();
+        };
+        loadQueue();
+        fireChanged();
+    }
+
+    /** Tải lại snapshot từ server. Chỉ báo UI khi dữ liệu thực sự đổi (tránh làm mới form khi polling). */
+    public static void refresh(ApiClient.Done cb) {
+        ApiClient.run(ApiClient.api().sync(), (snap, err) -> {
+            if (err == null && snap != null) {
+                String h = gson.toJson(snap);
+                boolean changed = !h.equals(lastSnapshot);
+                lastSnapshot = h;
+                state = snap;
+                if (changed) fireChanged();
             }
-        }
-        state = loaded != null ? loaded : Seed.build();
-        if (loaded == null) save();
-        fireChanged();
+            if (cb != null) cb.onDone(err);
+        });
     }
 
-    private static void save() {
-        try {
-            byte[] enc = Crypto.encrypt(gson.toJson(state).getBytes(StandardCharsets.UTF_8));
-            Files.write(new File(appCtx.getFilesDir(), "state.enc").toPath(), enc);
-        } catch (Exception ignored) {
-        }
+    /** POST không cần dữ liệu trả về → tải lại snapshot để cache và UI cập nhật. */
+    private static void mutate(Call<Void> call, ApiClient.Done cb) {
+        ApiClient.run(call, (v, err) -> {
+            if (err != null) {
+                cb.onDone(err);
+                return;
+            }
+            refresh(cb);
+        });
     }
 
-    /** Lưu xuống đĩa rồi báo cho UI. Gọi sau mỗi lần sửa {@link #state}. */
-    private static void commit() {
-        save();
-        fireChanged();
+    private static ApiClient.Done silent() {
+        return e -> {
+            if (e != null && errorHandler != null) errorHandler.accept(e);
+        };
     }
 
-    private static String nextNum() {
-        state.seq += 1;
-        return String.valueOf(state.seq);
-    }
-
-    private static String nextId(String prefix) {
-        return prefix + nextNum();
+    private static Map<String, String> map(String... kv) {
+        Map<String, String> m = new HashMap<>();
+        for (int i = 0; i + 1 < kv.length; i += 2) m.put(kv[i], kv[i + 1]);
+        return m;
     }
 
     private static SharedPreferences prefs() {
@@ -196,23 +207,7 @@ public final class Store {
         return s == null || s.trim().isEmpty();
     }
 
-    private static boolean allDigits(String s) {
-        for (int i = 0; i < s.length(); i++) {
-            if (!Character.isDigit(s.charAt(i))) return false;
-        }
-        return true;
-    }
-
-    private static int digitCount(String s) {
-        return Fmt.digits(s).length();
-    }
-
-    private static String nameOf(String userId) {
-        User u = user(userId);
-        return u != null ? u.name : "";
-    }
-
-    // ---------- tra cứu ----------
+    // ---------- tra cứu (đọc từ cache) ----------
     public static User user(String id) {
         if (id == null) return null;
         for (User u : state.users) if (u.id.equals(id)) return u;
@@ -270,96 +265,92 @@ public final class Store {
     }
 
     // ---------- P01: tài khoản & phân quyền ----------
-    private static boolean validContact(String c) {
-        boolean email = c.contains("@") && c.contains(".") && c.length() >= 6;
-        boolean phone = allDigits(c) && c.length() >= 9 && c.length() <= 11;
-        return email || phone;
-    }
-
-    /** @return null nếu thành công, ngược lại là thông báo lỗi. */
-    public static String startRegister(String name, String idNumber, String contact, String password, Role role) {
-        if (isBlank(name)) return "Vui lòng nhập thông tin cá nhân (họ tên).";
-        if (idNumber.length() < 9) return "Thông tin định danh (CCCD/CMND) không hợp lệ.";
-        String c = lower(contact.trim());
-        if (!validContact(c)) return "Email hoặc số điện thoại không hợp lệ.";
-        if (password.length() < 6) return "Mật khẩu tối thiểu 6 ký tự.";
-        if (role == Role.ADMIN) return "Không thể tự đăng ký vai trò Admin.";
-        for (User u : state.users) {
-            if (lower(u.contact).equals(c)) return "Tài khoản đã tồn tại.";
-        }
-        String id = nextId("u");
-        pendingReg = new User(id, name.trim(), idNumber.trim(), c, Crypto.hash(password, id), role);
-        lastOtp = String.valueOf(100000 + new SecureRandom().nextInt(900000));
-        Notifier.show(appCtx, 9001, "Mã xác thực RentConnect của bạn: " + lastOtp);
-        fireChanged();
-        return null;
-    }
-
-    public static String verifyOtp(String code) {
-        User p = pendingReg;
-        if (p == null) return "Phiên đăng ký đã hết hạn, vui lòng đăng ký lại.";
-        if (!code.equals(lastOtp)) return "Mã OTP không đúng.";
-        state.users.add(p);
-        pendingReg = null;
-        lastOtp = "";
-        commit();
-        return null;
-    }
-
-    public static String login(String contact, String password) {
-        String c = lower(contact.trim());
-        User u = null;
-        for (User x : state.users) {
-            if (lower(x.contact).equals(c)) {
-                u = x;
-                break;
+    public static void startRegister(String name, String idNumber, String contact, String password, Role role,
+                                     ApiClient.Done cb) {
+        Map<String, String> b = map("name", name, "idNumber", idNumber, "contact", contact.trim(),
+                "password", password, "role", role.name());
+        ApiClient.run(ApiClient.api().register(b), (r, err) -> {
+            if (err != null) {
+                cb.onDone(err);
+                return;
             }
+            pendingContact = lower(contact.trim());
+            lastOtp = (r != null && r.otp != null) ? r.otp : "";
+            if (!lastOtp.isEmpty()) Notifier.show(appCtx, 9001, "Mã xác thực RentConnect của bạn: " + lastOtp);
+            fireChanged();
+            cb.onDone(null);
+        });
+    }
+
+    public static void verifyOtp(String code, ApiClient.Done cb) {
+        if (pendingContact == null) {
+            cb.onDone("Phiên đăng ký đã hết hạn, vui lòng đăng ký lại.");
+            return;
         }
-        if (u == null) return "Tài khoản không tồn tại.";
-        if (!u.passHash.equals(Crypto.hash(password, u.id))) return "Sai mật khẩu.";
-        currentUserId = u.id;
-        prefs().edit().putString("bio_user", u.id).apply();
-        syncPending();
-        fireChanged();
-        return null;
+        ApiClient.run(ApiClient.api().verifyOtp(map("contact", pendingContact, "code", code)), (v, err) -> {
+            if (err == null) {
+                pendingContact = null;
+                lastOtp = "";
+                fireChanged();
+            }
+            cb.onDone(err);
+        });
     }
 
-    public static User biometricUser() {
-        return user(prefs().getString("bio_user", null));
+    public static void login(String contact, String password, ApiClient.Done cb) {
+        ApiClient.run(ApiClient.api().login(map("contact", contact.trim(), "password", password)), (r, err) -> {
+            if (err != null || r == null) {
+                cb.onDone(err != null ? err : "Đăng nhập thất bại.");
+                return;
+            }
+            TokenStore.set(r.token);
+            currentUserId = r.userId;
+            prefs().edit().putString("bio_user", r.userId).apply();
+            lastSnapshot = "";
+            refresh(e -> {
+                if (e != null) {
+                    currentUserId = null;
+                    TokenStore.clear();
+                } else {
+                    syncPending();
+                }
+                cb.onDone(e);
+            });
+        });
     }
 
-    public static String loginBiometric() {
-        User u = biometricUser();
-        if (u == null) return "Hãy đăng nhập bằng mật khẩu một lần để bật vân tay/khuôn mặt.";
-        currentUserId = u.id;
-        syncPending();
-        fireChanged();
-        return null;
+    /** Thay cho biometricUser() == null ở LoginFragment. */
+    public static boolean hasBiometricSession() {
+        return TokenStore.get() != null && prefs().getString("bio_user", null) != null;
+    }
+
+    public static void loginBiometric(ApiClient.Done cb) {
+        String uid = prefs().getString("bio_user", null);
+        if (TokenStore.get() == null || uid == null) {
+            cb.onDone("Hãy đăng nhập bằng mật khẩu một lần để bật vân tay/khuôn mặt.");
+            return;
+        }
+        currentUserId = uid;
+        lastSnapshot = "";
+        refresh(e -> {
+            if (e != null) currentUserId = null;
+            else syncPending();
+            cb.onDone(e);
+        });
     }
 
     public static void logout() {
         currentUserId = null;
-        fireChanged();
+        state = new AppState();
+        lastSnapshot = "";
+        fireChanged();   // token được giữ để mở khóa bằng sinh trắc học; muốn chặt hơn thì gọi TokenStore.clear()
     }
 
     public static void updateBank(String bankName, String bin, String acc) {
-        String id = currentUserId;
-        if (id == null) return;
-        User u = user(id);
-        if (u == null) return;
-        u.bankName = bankName;
-        u.bankBin = bin;
-        u.bankAcc = acc;
-        commit();
+        mutate(ApiClient.api().updateBank(map("bankName", bankName, "bankBin", bin, "bankAcc", acc)), silent());
     }
 
     // ---------- thông báo ----------
-    public static void notify(String userId, String text) {
-        state.notifs.add(new Notif(nextId("n"), userId, text));
-        commit();
-        if (userId != null && userId.equals(currentUserId)) Notifier.show(appCtx, (int) state.seq, text);
-    }
-
     public static List<Notif> myNotifs() {
         List<Notif> out = new ArrayList<>();
         for (Notif n : state.notifs) if (n.userId.equals(currentUserId)) out.add(n);
@@ -374,50 +365,25 @@ public final class Store {
     }
 
     public static void markAllRead() {
-        String id = currentUserId;
-        if (id == null) return;
-        for (Notif n : state.notifs) if (n.userId.equals(id)) n.read = true;
-        commit();
+        if (currentUserId == null) return;
+        mutate(ApiClient.api().markAllRead(), silent());
     }
 
     // ---------- P02: đăng tin & kiểm duyệt ----------
-    public static String submitRoom(Room r) {
-        if (isBlank(r.title)) return "Vui lòng nhập tiêu đề tin đăng.";
-        if (isBlank(r.province) || isBlank(r.district)) return "Vui lòng chọn Tỉnh/Thành phố và Quận/Huyện.";
-        if (r.area <= 0 || r.capacity <= 0) return "Diện tích và sức chứa phải lớn hơn 0.";
-        if (r.rent <= 0) return "Vui lòng nhập giá thuê.";
-        if (r.elecPrice <= 0 || r.waterPrice <= 0) return "Vui lòng nhập đơn giá điện và nước.";
-        r.id = nextId("r");
-        r.status = RoomStatus.PENDING;
-        state.rooms.add(r);
-        commit();
-        for (User u : new ArrayList<>(state.users)) {
-            if (u.role == Role.ADMIN) notify(u.id, "Tin đăng mới \"" + r.title + "\" đang chờ kiểm duyệt.");
-        }
-        return null;
+    public static void submitRoom(Room r, ApiClient.Done cb) {
+        Uploads.uploadAll(r.images, (urls, err) -> {
+            if (err != null) {
+                cb.onDone(err);
+                return;
+            }
+            r.images = urls;
+            mutate(ApiClient.api().submitRoom(r), cb);
+        });
     }
 
     public static void moderate(String roomId, RoomStatus status, String note) {
-        Room r = room(roomId);
-        if (r == null) return;
-        r.status = status;
-        r.adminNote = note;
-        commit();
-        String msg;
-        switch (status) {
-            case ACTIVE:
-                msg = "Tin đăng \"" + r.title + "\" đã được phê duyệt và đang hiển thị.";
-                break;
-            case REJECTED:
-                msg = ("Tin đăng \"" + r.title + "\" bị từ chối. " + note).trim();
-                break;
-            case NEED_INFO:
-                msg = ("Tin đăng \"" + r.title + "\" cần bổ sung: " + note).trim();
-                break;
-            default:
-                return;
-        }
-        notify(r.ownerId, msg);
+        mutate(ApiClient.api().moderate(roomId,
+                map("status", status.name(), "note", note == null ? "" : note)), silent());
     }
 
     public static void moderate(String roomId, RoomStatus status) {
@@ -431,7 +397,7 @@ public final class Store {
         return out;
     }
 
-    // ---------- P03: tìm kiếm, lọc ----------
+    // ---------- P03: tìm kiếm, lọc (chạy trên cache; server đã lọc phòng còn trống) ----------
     private static final class Scored {
         final Room room;
         final int score;
@@ -478,54 +444,19 @@ public final class Store {
     public static final List<String> SLOTS = Collections.unmodifiableList(Arrays.asList(
             "08:00 - 09:00", "09:00 - 10:00", "10:00 - 11:00", "14:00 - 15:00", "15:00 - 16:00", "16:00 - 17:00"));
 
-    public static String bookViewing(String roomId, String date, String slot, String phone, String note) {
-        String tenant = currentUserId;
-        if (tenant == null) return "Chưa đăng nhập.";
-        if (isBlank(date) || isBlank(slot)) return "Vui lòng chọn ngày và khung giờ.";
-        if (digitCount(phone) < 9) return "Số điện thoại liên hệ không hợp lệ.";
-        for (Viewing v : state.viewings) {
-            if (v.roomId.equals(roomId) && v.date.equals(date) && v.slot.equals(slot)
-                    && (v.status == ViewingStatus.PENDING || v.status == ViewingStatus.CONFIRMED)) {
-                return "Xung đột lịch: khung giờ này đã có người đặt. Vui lòng chọn khung giờ khác.";
-            }
+    public static void bookViewing(String roomId, String date, String slot, String phone, String note,
+                                   ApiClient.Done cb) {
+        if (currentUserId == null) {
+            cb.onDone("Chưa đăng nhập.");
+            return;
         }
-        Room room = room(roomId);
-        if (room == null) return "Không tìm thấy phòng.";
-        state.viewings.add(new Viewing(nextId("v"), roomId, tenant, date, slot, phone, note, ViewingStatus.PENDING));
-        commit();
-        notify(room.ownerId, nameOf(tenant) + " đặt lịch xem \"" + room.title + "\" lúc " + slot + " ngày " + date + ".");
-        return null;
+        mutate(ApiClient.api().bookViewing(map("roomId", roomId, "date", date, "slot", slot,
+                "phone", phone, "note", note == null ? "" : note)), cb);
     }
 
     public static void respondViewing(String id, ViewingStatus status, String response) {
-        Viewing v = null;
-        for (Viewing x : state.viewings) {
-            if (x.id.equals(id)) {
-                v = x;
-                break;
-            }
-        }
-        if (v == null) return;
-        v.status = status;
-        v.response = response;
-        commit();
-        Room room = room(v.roomId);
-        String title = room != null ? room.title : "";
-        String text;
-        switch (status) {
-            case CONFIRMED:
-                text = "Lịch xem \"" + title + "\" ngày " + v.date + " (" + v.slot + ") đã được xác nhận.";
-                break;
-            case CANCELLED:
-                text = ("Lịch xem \"" + title + "\" ngày " + v.date + " bị từ chối. " + response).trim();
-                break;
-            case COMPLETED:
-                text = "Lịch xem \"" + title + "\" đã hoàn tất.";
-                break;
-            default:
-                return;
-        }
-        notify(v.tenantId, text);
+        mutate(ApiClient.api().respondViewing(id,
+                map("status", status.name(), "response", response == null ? "" : response)), silent());
     }
 
     public static void respondViewing(String id, ViewingStatus status) {
@@ -553,13 +484,8 @@ public final class Store {
 
     // ---------- P05: chat & hỗ trợ ----------
     public static void sendMessage(String toId, String text) {
-        String from = currentUserId;
-        if (from == null) return;
-        if (isBlank(text)) return;
-        String t = text.trim();
-        state.messages.add(new Message(nextId("m"), from, toId, t));
-        commit();
-        notify(toId, nameOf(from) + ": " + (t.length() > 60 ? t.substring(0, 60) : t));
+        if (currentUserId == null || isBlank(text)) return;
+        mutate(ApiClient.api().sendMessage(map("toId", toId, "text", text.trim())), silent());
     }
 
     public static List<Message> thread(String a, String b) {
@@ -580,26 +506,30 @@ public final class Store {
         return new ArrayList<>(out);
     }
 
-    public static String createSupport(String content, List<String> attachments) {
-        String uid = currentUserId;
-        if (uid == null) return "Chưa đăng nhập.";
-        if (isBlank(content)) return "Vui lòng nhập nội dung yêu cầu.";
-        state.supports.add(new SupportTicket(nextId("s"), uid, content.trim(), attachments));
-        commit();
-        for (User u : new ArrayList<>(state.users)) {
-            if (u.role == Role.ADMIN) notify(u.id, "Yêu cầu hỗ trợ mới từ " + nameOf(uid) + ".");
+    public static void createSupport(String content, List<String> attachments, ApiClient.Done cb) {
+        if (currentUserId == null) {
+            cb.onDone("Chưa đăng nhập.");
+            return;
         }
-        return null;
+        if (isBlank(content)) {
+            cb.onDone("Vui lòng nhập nội dung yêu cầu.");
+            return;
+        }
+        Uploads.uploadAll(attachments, (urls, err) -> {
+            if (err != null) {
+                cb.onDone(err);
+                return;
+            }
+            Map<String, Object> b = new HashMap<>();
+            b.put("content", content.trim());
+            b.put("attachments", urls);
+            mutate(ApiClient.api().createSupport(b), cb);
+        });
     }
 
     public static void replySupport(String id, String text) {
-        SupportTicket s = support(id);
-        if (s == null) return;
         if (isBlank(text)) return;
-        s.reply = text.trim();
-        s.replyTs = System.currentTimeMillis();
-        commit();
-        notify(s.userId, "Admin đã phản hồi yêu cầu hỗ trợ của bạn.");
+        mutate(ApiClient.api().replySupport(id, map("text", text.trim())), silent());
     }
 
     // ---------- P06: hợp đồng ----------
@@ -618,34 +548,27 @@ public final class Store {
         return d.format(DMY);
     }
 
-    public static String createContract(String roomId, String tenantId, String start, String end, long rent,
-                                        long deposit, int cycle, int billingDay, String terms) {
-        String landlord = currentUserId;
-        if (landlord == null) return "Chưa đăng nhập.";
-        Room room = room(roomId);
-        if (room == null) return "Chưa chọn phòng.";
-        if (user(tenantId) == null) return "Chưa chọn người thuê.";
-        LocalDate s = parseDate(start);
-        if (s == null) return "Ngày bắt đầu không hợp lệ (dd/mm/yyyy).";
-        LocalDate e = parseDate(end);
-        if (e == null) return "Ngày kết thúc không hợp lệ (dd/mm/yyyy).";
-        if (!e.isAfter(s)) return "Ngày kết thúc phải sau ngày bắt đầu.";
-        if (rent <= 0) return "Vui lòng nhập giá thuê.";
-        if (activeContractOfRoom(roomId) != null) return "Phòng này đang có hợp đồng còn hiệu lực.";
-        state.contracts.add(new Contract(nextId("c"), roomId, landlord, tenantId, start.trim(), end.trim(), rent,
-                deposit, cycle, billingDay, terms.trim(), ContractStatus.DRAFT));
-        commit();
-        notify(tenantId, "Bạn có hợp đồng thuê \"" + room.title + "\" cần xác nhận.");
-        return null;
+    public static void createContract(String roomId, String tenantId, String start, String end, long rent,
+                                      long deposit, int cycle, int billingDay, String terms, ApiClient.Done cb) {
+        if (currentUserId == null) {
+            cb.onDone("Chưa đăng nhập.");
+            return;
+        }
+        Map<String, Object> b = new HashMap<>();
+        b.put("roomId", roomId);
+        b.put("tenantId", tenantId);
+        b.put("start", start == null ? "" : start.trim());
+        b.put("end", end == null ? "" : end.trim());
+        b.put("rent", rent);
+        b.put("deposit", deposit);
+        b.put("cycleMonths", cycle);
+        b.put("billingDay", billingDay);
+        b.put("terms", terms == null ? "" : terms.trim());
+        mutate(ApiClient.api().createContract(b), cb);
     }
 
     public static void confirmContract(String id) {
-        Contract c = contract(id);
-        if (c == null) return;
-        if (c.status != ContractStatus.DRAFT) return; // NFR09: đã xác nhận thì khóa chỉnh sửa
-        c.status = ContractStatus.ACTIVE;
-        commit();
-        notify(c.landlordId, nameOf(c.tenantId) + " đã xác nhận hợp đồng. Hợp đồng có hiệu lực.");
+        mutate(ApiClient.api().confirmContract(id), silent());
     }
 
     public static List<Contract> contractsFor(User user) {
@@ -666,123 +589,144 @@ public final class Store {
         return out;
     }
 
-    // ---------- P07: ghi nhận điện nước (offline-first) ----------
+    // ---------- P07: ghi nhận điện nước (offline-first, hàng đợi cục bộ) ----------
+    private static final List<MeterReading> queue = new ArrayList<>();
+    private static boolean syncing = false;
+
+    private static void loadQueue() {
+        queue.clear();
+        List<MeterReading> l = gson.fromJson(prefs().getString("pending_readings", "[]"),
+                new TypeToken<List<MeterReading>>() {
+                }.getType());
+        if (l != null) queue.addAll(l);
+    }
+
+    private static void saveQueue() {
+        prefs().edit().putString("pending_readings", gson.toJson(queue)).apply();
+    }
+
+    private static List<MeterReading> allReadings(String roomId) {
+        List<MeterReading> out = new ArrayList<>();
+        for (MeterReading m : state.readings) if (m.roomId.equals(roomId)) out.add(m);
+        for (MeterReading m : queue) if (m.roomId.equals(roomId)) out.add(m);
+        return out;
+    }
+
     public static String currentPeriod() {
         return LocalDate.now().format(DateTimeFormatter.ofPattern("MM/yyyy"));
     }
 
     public static MeterReading lastReading(String roomId) {
         MeterReading best = null;
-        for (MeterReading m : state.readings) {
-            if (m.roomId.equals(roomId) && (best == null || m.ts > best.ts)) best = m;
-        }
+        for (MeterReading m : allReadings(roomId)) if (best == null || m.ts > best.ts) best = m;
         return best;
     }
 
     public static List<MeterReading> readingsOf(String roomId) {
-        List<MeterReading> out = new ArrayList<>();
-        for (MeterReading m : state.readings) if (m.roomId.equals(roomId)) out.add(m);
+        List<MeterReading> out = allReadings(roomId);
         Collections.sort(out, (a, b) -> Long.compare(b.ts, a.ts));
         return out;
     }
 
-    public static String submitReading(String roomId, Integer elecNew, Integer waterNew, String elecPhoto,
-                                       String waterPhoto) {
+    public static int pendingCount() {
+        return queue.size();
+    }
+
+    public static void submitReading(String roomId, Integer elecNew, Integer waterNew, String elecPhoto,
+                                     String waterPhoto, ApiClient.Done cb) {
         MeterReading last = lastReading(roomId);
         int eo = last != null ? last.elecNew : 0;
         int wo = last != null ? last.waterNew : 0;
-        if (elecNew == null || waterNew == null) return "Vui lòng nhập chỉ số điện và nước mới.";
-        if (elecNew < eo) return "Chỉ số điện mới (" + elecNew + ") nhỏ hơn chỉ số cũ (" + eo + ").";
-        if (waterNew < wo) return "Chỉ số nước mới (" + waterNew + ") nhỏ hơn chỉ số cũ (" + wo + ").";
-        if (isBlank(elecPhoto) || isBlank(waterPhoto)) return "Vui lòng chụp ảnh công tơ điện và nước làm minh chứng.";
+        if (elecNew == null || waterNew == null) {
+            cb.onDone("Vui lòng nhập chỉ số điện và nước mới.");
+            return;
+        }
+        if (elecNew < eo) {
+            cb.onDone("Chỉ số điện mới (" + elecNew + ") nhỏ hơn chỉ số cũ (" + eo + ").");
+            return;
+        }
+        if (waterNew < wo) {
+            cb.onDone("Chỉ số nước mới (" + waterNew + ") nhỏ hơn chỉ số cũ (" + wo + ").");
+            return;
+        }
+        if (isBlank(elecPhoto) || isBlank(waterPhoto)) {
+            cb.onDone("Vui lòng chụp ảnh công tơ điện và nước làm minh chứng.");
+            return;
+        }
         String period = currentPeriod();
-        for (MeterReading m : state.readings) {
-            if (m.roomId.equals(roomId) && m.period.equals(period)) return "Phòng đã được chốt chỉ số kỳ " + period + ".";
+        for (MeterReading m : allReadings(roomId)) {
+            if (m.period.equals(period)) {
+                cb.onDone("Phòng đã được chốt chỉ số kỳ " + period + ".");
+                return;
+            }
         }
-        boolean online = isOnline();
-        MeterReading r = new MeterReading(nextId("m"), roomId, period, eo, elecNew, wo, waterNew, elecPhoto,
-                waterPhoto, System.currentTimeMillis(), online);
-        state.readings.add(r);
-        commit();
-        if (online) finalizeReading(r);
-        return null;
+        queue.add(new MeterReading("", roomId, period, eo, elecNew, wo, waterNew, elecPhoto, waterPhoto,
+                System.currentTimeMillis(), false));
+        saveQueue();
+        fireChanged();
+        if (isOnline()) syncPending();
+        cb.onDone(null);   // offline-first: ghi nhận ngay, đồng bộ sau
     }
 
-    public static int pendingCount() {
-        int c = 0;
-        for (MeterReading m : state.readings) if (!m.synced) c++;
-        return c;
-    }
-
-    /** Đồng bộ các bản ghi lưu ngoại tuyến lên "máy chủ" khi có mạng. */
+    /** Đẩy các bản ghi trong hàng đợi lên server khi có mạng. */
     public static void syncPending() {
-        if (!isOnline()) return;
-        List<MeterReading> pending = new ArrayList<>();
-        for (MeterReading m : state.readings) if (!m.synced) pending.add(m);
-        if (pending.isEmpty()) return;
-        for (MeterReading m : pending) m.synced = true;
-        commit();
-        for (MeterReading m : pending) finalizeReading(m);
-        if (currentUserId != null) {
-            notify(currentUserId, "Đã đồng bộ " + pending.size() + " bản ghi điện nước lưu ngoại tuyến.");
-        }
+        if (!isOnline() || syncing || queue.isEmpty() || currentUserId == null) return;
+        syncing = true;
+        pushNext(0);
     }
 
-    private static void finalizeReading(MeterReading r) {
-        Contract c = activeContractOfRoom(r.roomId);
-        if (c == null) return;
-        Room room = room(r.roomId);
-        if (room == null) return;
-        notify(c.tenantId, "Chỉ số điện nước kỳ " + r.period + " của \"" + room.title
-                + "\" đã được cập nhật. Vui lòng đối chiếu.");
-        createDraftInvoice(c, room, r);
+    private static void pushNext(int okCount) {
+        if (queue.isEmpty()) {
+            syncing = false;
+            refresh(null);
+            if (okCount > 0) {
+                Notifier.show(appCtx, 9101, "Đã đồng bộ " + okCount + " bản ghi điện nước lưu ngoại tuyến.");
+            }
+            return;
+        }
+        MeterReading r = queue.get(0);
+        Uploads.uploadAll(Arrays.asList(r.elecPhoto, r.waterPhoto), (urls, upErr) -> {
+            if (upErr != null) {
+                stopSync(okCount);
+                return;
+            }
+            Map<String, Object> b = new HashMap<>();
+            b.put("roomId", r.roomId);
+            b.put("elecNew", r.elecNew);
+            b.put("waterNew", r.waterNew);
+            b.put("elecPhoto", urls.get(0));
+            b.put("waterPhoto", urls.get(1));
+            b.put("period", r.period);
+            b.put("ts", r.ts);
+            ApiClient.run(ApiClient.api().submitReading(b), (v, err) -> {
+                if (ApiClient.NETWORK_ERROR.equals(err)) {   // lỗi mạng: giữ lại, thử sau
+                    stopSync(okCount);
+                    return;
+                }
+                queue.remove(0);
+                saveQueue();
+                if (err != null) Notifier.show(appCtx, 9100, "Không đồng bộ được bản ghi điện nước: " + err);
+                pushNext(err == null ? okCount + 1 : okCount);
+            });
+        });
+    }
+
+    private static void stopSync(int okCount) {
+        syncing = false;
+        if (okCount > 0) refresh(null);
+        fireChanged();
     }
 
     // ---------- P08: hóa đơn & thanh toán ----------
-    private static void createDraftInvoice(Contract c, Room room, MeterReading r) {
-        for (Invoice i : state.invoices) {
-            if (i.roomId.equals(room.id) && i.period.equals(r.period)) return;
-        }
-        int elecUsed = Billing.consumption(r.elecOld, r.elecNew);
-        int waterUsed = Billing.consumption(r.waterOld, r.waterNew);
-        long rent = Billing.rent(c.rent, c.cycleMonths);
-        long elec = Billing.utility(r.elecOld, r.elecNew, room.elecPrice);
-        long water = Billing.utility(r.waterOld, r.waterNew, room.waterPrice);
-        long fees = Billing.fees(room.fees, c.cycleMonths);
-        List<LogEntry> history = new ArrayList<>();
-        history.add(new LogEntry(System.currentTimeMillis(), "Hệ thống tạo bản nháp hóa đơn"));
-        state.invoices.add(new Invoice(nextId("i"), c.id, room.id, c.tenantId, c.landlordId, r.period, rent,
-                elecUsed, elec, waterUsed, water, fees, 0, "", Billing.total(rent, elec, water, fees, 0),
-                InvoiceStatus.DRAFT, history));
-        commit();
-        notify(c.landlordId, "Bản nháp hóa đơn kỳ " + r.period + " của \"" + room.title + "\" đã sẵn sàng để duyệt.");
-    }
-
-    public static String issueInvoice(String id, long adjust, String reason) {
-        Invoice inv = invoice(id);
-        if (inv == null) return "Không tìm thấy hóa đơn.";
-        if (inv.status != InvoiceStatus.DRAFT) return "Hóa đơn đã được xuất.";
-        if (adjust != 0L && isBlank(reason)) return "Vui lòng nhập lý do cho khoản phát sinh/giảm trừ.";
-        long total = Billing.total(inv.rentAmt, inv.elecAmt, inv.waterAmt, inv.feeAmt, adjust);
-        if (total < 0) return "Tổng tiền không được âm.";
-        inv.adjust = adjust;
-        inv.adjustReason = reason.trim();
-        inv.total = total;
-        inv.status = InvoiceStatus.ISSUED;
-        inv.history.add(new LogEntry(System.currentTimeMillis(), "Landlord duyệt & xuất hóa đơn"));
-        commit();
-        notify(inv.tenantId, "Hóa đơn kỳ " + inv.period + " mới: " + Fmt.formatMoney(total) + ". Vui lòng thanh toán.");
-        return null;
+    public static void issueInvoice(String id, long adjust, String reason, ApiClient.Done cb) {
+        Map<String, Object> b = new HashMap<>();
+        b.put("adjust", adjust);
+        b.put("reason", reason == null ? "" : reason.trim());
+        mutate(ApiClient.api().issueInvoice(id, b), cb);
     }
 
     public static void markPaid(String id) {
-        Invoice inv = invoice(id);
-        if (inv == null) return;
-        if (inv.status != InvoiceStatus.ISSUED) return;
-        inv.status = InvoiceStatus.PAID;
-        inv.history.add(new LogEntry(System.currentTimeMillis(), "Landlord xác nhận đã nhận tiền → Paid"));
-        commit();
-        notify(inv.tenantId, "Hóa đơn kỳ " + inv.period + " đã được xác nhận thanh toán. Cảm ơn bạn!");
+        mutate(ApiClient.api().markPaid(id), silent());
     }
 
     private static long firstTs(List<LogEntry> history) {
@@ -813,36 +757,40 @@ public final class Store {
     public static final List<String> PRIORITIES =
             Collections.unmodifiableList(Arrays.asList("Bình thường", "Gấp", "Rất gấp"));
 
-    public static TicketResult createTicket(String category, String priority, String desc, List<String> photos) {
-        String tenant = currentUserId;
-        if (tenant == null) return new TicketResult("Chưa đăng nhập.", null);
-        Contract c = activeContractOfTenant(tenant);
-        if (c == null) {
-            return new TicketResult("Bạn chưa có hợp đồng thuê phòng còn hiệu lực để báo sự cố.", null);
+    /** cb nhận (id phiếu, lỗi); id == null khi có lỗi. */
+    public static void createTicket(String category, String priority, String desc, List<String> photos,
+                                    ApiClient.Result<String> cb) {
+        if (currentUserId == null) {
+            cb.onResult(null, "Chưa đăng nhập.");
+            return;
         }
-        if (isBlank(desc)) return new TicketResult("Vui lòng mô tả tình trạng sự cố.", null);
-        List<LogEntry> history = new ArrayList<>();
-        history.add(new LogEntry(System.currentTimeMillis(), "Tenant gửi phiếu – Chờ xử lý"));
-        Ticket t = new Ticket(nextId("t"), c.roomId, tenant, c.landlordId, category, priority, desc.trim(), photos,
-                TicketStatus.OPEN, history);
-        state.tickets.add(t);
-        commit();
-        Room room = room(c.roomId);
-        notify(c.landlordId, "Phiếu sự cố mới (" + category + " – " + priority + ") tại \""
-                + (room != null ? room.title : "null") + "\".");
-        return new TicketResult(null, t.id);
+        if (isBlank(desc)) {
+            cb.onResult(null, "Vui lòng mô tả tình trạng sự cố.");
+            return;
+        }
+        Uploads.uploadAll(photos, (urls, err) -> {
+            if (err != null) {
+                cb.onResult(null, err);
+                return;
+            }
+            Map<String, Object> b = new HashMap<>();
+            b.put("category", category);
+            b.put("priority", priority);
+            b.put("desc", desc.trim());
+            b.put("photos", urls);
+            ApiClient.run(ApiClient.api().createTicket(b), (r, e) -> {
+                if (e != null) {
+                    cb.onResult(null, e);
+                    return;
+                }
+                String id = r != null ? r.id : null;
+                refresh(x -> cb.onResult(id, null));
+            });
+        });
     }
 
     public static void setTicketStatus(String id, TicketStatus status) {
-        Ticket t = ticket(id);
-        if (t == null) return;
-        User me = user(currentUserId);
-        String actor = me != null ? me.name : "";
-        t.status = status;
-        t.history.add(new LogEntry(System.currentTimeMillis(), actor + " → " + status.label));
-        commit();
-        String other = t.tenantId.equals(currentUserId) ? t.landlordId : t.tenantId;
-        notify(other, "Phiếu sự cố (" + t.category + ") chuyển sang: " + status.label + ".");
+        mutate(ApiClient.api().setTicketStatus(id, map("status", status.name())), silent());
     }
 
     public static List<Ticket> ticketsFor(User user) {
@@ -865,10 +813,7 @@ public final class Store {
 
     // ---------- tiện ích quản trị ----------
     public static void generateMock() {
-        AppState result = Seed.mock(state, Store::nextNum);
-        result.seq = state.seq;
-        state = result;
-        commit();
+        mutate(ApiClient.api().generateMock(), silent());
     }
 
     /** Sao chép ảnh (từ Uri stream) vào bộ nhớ riêng của app, trả về đường dẫn tuyệt đối. */

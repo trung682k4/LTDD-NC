@@ -55,7 +55,7 @@ public class RoomFormFragment extends BaseFragment {
         PhotoStrip photos = v(R.id.photos);
         photos.setHelper(photoHelper);
         v(R.id.btn_add_fee).setOnClickListener(b -> showFeeDialog());
-        v(R.id.btn_submit).setOnClickListener(b -> submit(photos.getPaths()));
+        v(R.id.btn_submit).setOnClickListener(b -> submit(b, photos.getPaths()));
     }
 
     private void bindProvince() {
@@ -123,7 +123,7 @@ public class RoomFormFragment extends BaseFragment {
                 .show();
     }
 
-    private void submit(List<String> photos) {
+    private void submit(View button, List<String> photos) {
         User me = me();
         if (me == null) return;
         List<String> amenities = new ArrayList<>();
@@ -133,12 +133,16 @@ public class RoomFormFragment extends BaseFragment {
                 Fmt.toLong(Ui.text(v(R.id.rent))), Fmt.toLong(Ui.text(v(R.id.deposit))),
                 Fmt.toLong(Ui.text(v(R.id.elec))), Fmt.toLong(Ui.text(v(R.id.water))),
                 new ArrayList<>(fees), amenities, photos, RoomStatus.PENDING);
-        String e = Store.submitRoom(room);
-        if (e == null) {
-            toast(getString(R.string.s_da_gui_duyet_tin_o_trang_thai_cho_duye));
-            pop();
-        } else {
-            Ui.show((TextView) v(R.id.error), e);
-        }
+        button.setEnabled(false);
+        Store.submitRoom(room, e -> {
+            button.setEnabled(true);
+            if (!isAdded()) return;
+            if (e == null) {
+                toast(getString(R.string.s_da_gui_duyet_tin_o_trang_thai_cho_duye));
+                pop();
+            } else {
+                Ui.show((TextView) v(R.id.error), e);
+            }
+        });
     }
 }

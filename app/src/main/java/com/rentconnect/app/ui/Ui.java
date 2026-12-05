@@ -20,6 +20,7 @@ import androidx.annotation.ColorRes;
 import androidx.annotation.DrawableRes;
 import androidx.core.content.ContextCompat;
 
+import com.bumptech.glide.Glide;
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.textfield.TextInputLayout;
 import com.google.zxing.BarcodeFormat;
@@ -28,6 +29,7 @@ import com.google.zxing.common.BitMatrix;
 import com.google.zxing.qrcode.QRCodeWriter;
 import com.rentconnect.app.R;
 
+import java.io.File;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -301,18 +303,16 @@ public final class Ui {
     public static void bindThumb(View thumb, String path, String label) {
         ImageView img = thumb.findViewById(R.id.thumb_img);
         TextView lb = thumb.findViewById(R.id.thumb_label);
-        Bitmap bmp = null;
-        if (path != null && !path.isEmpty()) {
-            try {
-                BitmapFactory.Options o = new BitmapFactory.Options();
-                o.inSampleSize = 4;
-                bmp = BitmapFactory.decodeFile(path, o);
-            } catch (Exception ignored) {
-            }
+        boolean has = path != null && !path.isEmpty();
+        if (has) {
+            Glide.with(img.getContext()).load(path.startsWith("http") ? path : new File(path))
+                    .centerCrop().into(img);
+        } else {
+            Glide.with(img.getContext()).clear(img);
+            img.setImageDrawable(null);
         }
-        img.setImageBitmap(bmp);
         lb.setText(label);
-        lb.setVisibility(bmp == null ? View.VISIBLE : View.GONE);
+        lb.setVisibility(has ? View.GONE : View.VISIBLE);
     }
 
     /** Gắn tối đa 2 ảnh vào hai khung có sẵn; emptyLabel == null thì ẩn khung khi không có ảnh. */

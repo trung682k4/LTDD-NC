@@ -4,3 +4,11 @@
 /.idea/
 build/
 .DS_Store
+repomix-*.xml
+npx
+local.properties
+RentConnect.Api/bin/
+RentConnect.Api/obj/
+RentConnect.Api/uploads/
+RentConnect.Api/appsettings.json
+RentConnect.Api/appsettings.Development.json

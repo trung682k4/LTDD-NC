@@ -36,11 +36,15 @@ public class RegisterFragment extends BaseFragment {
 
         TextView error = v(R.id.error);
         v(R.id.btn_register).setOnClickListener(b -> {
-            String e = Store.startRegister(
+            b.setEnabled(false);
+            Store.startRegister(
                     Ui.text(v(R.id.name)).trim(), Ui.text(v(R.id.id_no)).trim(),
-                    Ui.text(v(R.id.contact)).trim(), Ui.text(v(R.id.password)), role);
-            if (e == null) push(new OtpFragment());
-            else Ui.show(error, e);
+                    Ui.text(v(R.id.contact)).trim(), Ui.text(v(R.id.password)), role, e -> {
+                        b.setEnabled(true);
+                        if (!isAdded()) return;
+                        if (e == null) push(new OtpFragment());
+                        else Ui.show(error, e);
+                    });
         });
         v(R.id.link_login).setOnClickListener(b -> pop());
     }

@@ -1,0 +1,6 @@
+@RentConnect.Api_HostAddress = http://localhost:5217
+
+GET {{RentConnect.Api_HostAddress}}/weatherforecast/
+Accept: application/json
+
+###

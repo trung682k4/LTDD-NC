@@ -23,6 +23,7 @@ import com.google.android.material.appbar.MaterialToolbar;
 import com.google.android.material.bottomnavigation.BottomNavigationView;
 import com.rentconnect.app.model.Role;
 import com.rentconnect.app.model.User;
+import com.rentconnect.app.Store;
 import com.rentconnect.app.ui.BaseFragment;
 import com.rentconnect.app.ui.ChatListFragment;
 import com.rentconnect.app.ui.InvoiceListFragment;
@@ -42,6 +43,14 @@ public class MainActivity extends AppCompatActivity implements Store.Listener {
     private static final String KEY_SHOWN = "shown_user";
 
     private final Handler main = new Handler(Looper.getMainLooper());
+    private static final long POLL_MS = 30_000L;
+    private final Runnable poll = new Runnable() {
+        @Override
+        public void run() {
+            if (Store.currentUserId() != null && Store.isOnline()) Store.refresh(null);
+            main.postDelayed(this, POLL_MS);
+        }
+    };
     private ConnectivityManager.NetworkCallback callback;
 
     private MaterialToolbar toolbar;
@@ -49,6 +58,7 @@ public class MainActivity extends AppCompatActivity implements Store.Listener {
     private TextView banner;
     private View notifAction;
     private TextView notifBadge;
+    private SensorReporter sensors;
 
     /** Người dùng mà giao diện hiện tại đang dựng cho ("" = chưa đăng nhập, null = chưa dựng). */
     private String shownUser;
@@ -64,11 +74,14 @@ public class MainActivity extends AppCompatActivity implements Store.Listener {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         Store.init(getApplicationContext());
+        Store.setErrorHandler(msg -> android.widget.Toast
+                .makeText(getApplicationContext(), msg, android.widget.Toast.LENGTH_LONG).show());
         Notifier.createChannel(this);
         if (Build.VERSION.SDK_INT >= 33) notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS);
         watchNetwork();
 
         setContentView(R.layout.activity_main);
+        sensors = new SensorReporter(this);
         toolbar = findViewById(R.id.toolbar);
         bottom = findViewById(R.id.bottom_nav);
         banner = findViewById(R.id.offline_banner);
@@ -101,14 +114,28 @@ public class MainActivity extends AppCompatActivity implements Store.Listener {
         super.onStart();
         Store.addListener(this);
         syncRoot();
+        if (Store.currentUserId() != null) Store.refresh(null);   // làm mới ngay khi quay lại app
+        main.postDelayed(poll, POLL_MS);
     }
 
     @Override
     protected void onStop() {
+        main.removeCallbacks(poll);
         Store.removeListener(this);
         super.onStop();
     }
 
+    @Override
+    protected void onResume() {
+        super.onResume();
+        sensors.start();
+    }
+
+    @Override
+    protected void onPause() {
+        sensors.stop();
+        super.onPause();
+    }
     // ---------- Store thay đổi ----------
     @Override
     public void onStoreChanged() {

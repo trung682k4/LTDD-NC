@@ -1,7 +1,5 @@
 package com.rentconnect.app.ui;
 
-import android.view.View;
-
 import com.rentconnect.app.Fmt;
 import com.rentconnect.app.R;
 import com.rentconnect.app.Store;

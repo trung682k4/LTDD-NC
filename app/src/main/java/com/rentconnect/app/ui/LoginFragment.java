@@ -41,14 +41,16 @@ public class LoginFragment extends BaseFragment {
         v(R.id.btn_login).setOnClickListener(b -> {
             String contact = Ui.text(v(R.id.contact));
             String pass = Ui.text(v(R.id.password));
-            Ui.show(error, Store.login(contact, pass));
+            Store.login(contact, pass, e -> {
+                if (isAdded()) Ui.show(error, e);
+            });
         });
         v(R.id.btn_biometric).setOnClickListener(b -> biometric());
         v(R.id.link_register).setOnClickListener(b -> push(new RegisterFragment()));
     }
 
     private void biometric() {
-        if (Store.biometricUser() == null) {
+        if (!Store.hasBiometricSession()) {
             Ui.show(error, getString(R.string.s_hay_dang_nhap_bang_mat_khau_mot_lan_de));
             return;
         }
@@ -61,7 +63,9 @@ public class LoginFragment extends BaseFragment {
                 new BiometricPrompt.AuthenticationCallback() {
                     @Override
                     public void onAuthenticationSucceeded(@NonNull BiometricPrompt.AuthenticationResult result) {
-                        Ui.show(error, Store.loginBiometric());
+                        Store.loginBiometric(e -> {
+                            if (isAdded()) Ui.show(error, e);
+                        });
                     }
 
                     @Override
