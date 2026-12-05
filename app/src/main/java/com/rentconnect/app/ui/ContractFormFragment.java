@@ -43,7 +43,8 @@ public class ContractFormFragment extends BaseFragment {
     }
 
     private static String label(User u) {
-        return u.name + " · " + u.contact;
+        String contact = (u.contact == null || u.contact.isEmpty()) ? "#" + u.id : u.contact;
+        return u.name + " · " + contact;
     }
 
     @Override
@@ -93,17 +94,22 @@ public class ContractFormFragment extends BaseFragment {
                 Ui.show(error, getString(R.string.s_vui_long_chon_nguoi_thue));
                 return;
             }
+            final User chosen = tenant;
             int months = Ui.toInt(cycle.split(" ")[0]);
             int billingDay = Ui.toInt(day);
-            String e = Store.createContract(roomId, tenant.id, Ui.text(v(R.id.start)).trim(), Ui.text(v(R.id.end)).trim(),
+            b.setEnabled(false);
+            Store.createContract(roomId, chosen.id, Ui.text(v(R.id.start)).trim(), Ui.text(v(R.id.end)).trim(),
                     Fmt.toLong(Ui.text(v(R.id.rent))), Fmt.toLong(Ui.text(v(R.id.deposit))),
-                    months == 0 ? 1 : months, billingDay == 0 ? 5 : billingDay, Ui.text(v(R.id.terms)));
-            if (e == null) {
-                toast(getString(R.string.s_da_gui_ban_nhap_hop_dong_cho_nguoi_thu));
-                pop();
-            } else {
-                Ui.show(error, e);
-            }
+                    months == 0 ? 1 : months, billingDay == 0 ? 5 : billingDay, Ui.text(v(R.id.terms)), e -> {
+                        b.setEnabled(true);
+                        if (!isAdded()) return;
+                        if (e == null) {
+                            toast(getString(R.string.s_da_gui_ban_nhap_hop_dong_cho_nguoi_thu));
+                            pop();
+                        } else {
+                            Ui.show(error, e);
+                        }
+                    });
         });
     }
 }

@@ -37,13 +37,17 @@ public class OtpFragment extends BaseFragment {
         }
 
         v(R.id.btn_verify).setOnClickListener(b -> {
-            String e = Store.verifyOtp(Ui.text(otp));
-            if (e == null) {
-                toast(getString(R.string.s_tao_tai_khoan_thanh_cong_hay_dang_nhap));
-                host().popToRoot();
-            } else {
-                Ui.show(error, e);
-            }
+            b.setEnabled(false);
+            Store.verifyOtp(Ui.text(otp), e -> {
+                b.setEnabled(true);
+                if (!isAdded()) return;
+                if (e == null) {
+                    toast(getString(R.string.s_tao_tai_khoan_thanh_cong_hay_dang_nhap));
+                    host().popToRoot();
+                } else {
+                    Ui.show(error, e);
+                }
+            });
         });
 
         otp.post(() -> {

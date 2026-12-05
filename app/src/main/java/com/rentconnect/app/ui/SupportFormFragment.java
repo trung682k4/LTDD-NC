@@ -30,13 +30,17 @@ public class SupportFormFragment extends BaseFragment {
         files.setHelper(photoHelper);
         TextView error = v(R.id.error);
         v(R.id.btn_submit).setOnClickListener(b -> {
-            String e = Store.createSupport(Ui.text(v(R.id.content)), files.getPaths());
-            if (e == null) {
-                toast(getString(R.string.s_da_gui_yeu_cau_toi_admin));
-                pop();
-            } else {
-                Ui.show(error, e);
-            }
+            b.setEnabled(false);
+            Store.createSupport(Ui.text(v(R.id.content)), files.getPaths(), e -> {
+                b.setEnabled(true);
+                if (!isAdded()) return;
+                if (e == null) {
+                    toast(getString(R.string.s_da_gui_yeu_cau_toi_admin));
+                    pop();
+                } else {
+                    Ui.show(error, e);
+                }
+            });
         });
     }
 }

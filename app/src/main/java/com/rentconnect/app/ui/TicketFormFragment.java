@@ -34,13 +34,17 @@ public class TicketFormFragment extends BaseFragment {
         photos.setHelper(photoHelper);
         TextView error = v(R.id.error);
         v(R.id.btn_submit).setOnClickListener(b -> {
-            Store.TicketResult r = Store.createTicket(cat, pri, Ui.text(v(R.id.desc)), photos.getPaths());
-            if (r.error == null && r.ticketId != null) {
-                pop();
-                push(BaseFragment.withId(new TicketSentFragment(), r.ticketId));
-            } else {
-                Ui.show(error, r.error != null ? r.error : "Lỗi không xác định.");
-            }
+            b.setEnabled(false);
+            Store.createTicket(cat, pri, Ui.text(v(R.id.desc)), photos.getPaths(), (id, err) -> {
+                b.setEnabled(true);
+                if (!isAdded()) return;
+                if (err == null && id != null) {
+                    pop();
+                    push(BaseFragment.withId(new TicketSentFragment(), id));
+                } else {
+                    Ui.show(error, err != null ? err : "Lỗi không xác định.");
+                }
+            });
         });
     }
 }

@@ -63,13 +63,15 @@ public class MeterFormFragment extends BaseFragment {
             String ws = Ui.text(v(R.id.water)).trim();
             Integer elec = es.isEmpty() ? null : Integer.valueOf(Ui.toInt(es));
             Integer water = ws.isEmpty() ? null : Integer.valueOf(Ui.toInt(ws));
-            String e = Store.submitReading(roomId, elec, water, elecPhoto, waterPhoto);
-            if (e == null) {
-                toast(Store.isOnline() ? "Đã lưu và đồng bộ." : "Đã lưu ngoại tuyến, sẽ đồng bộ khi có mạng.");
-                pop();
-            } else {
-                Ui.show(error, e);
-            }
+            Store.submitReading(roomId, elec, water, elecPhoto, waterPhoto, e -> {
+                if (!isAdded()) return;
+                if (e == null) {
+                    toast(Store.isOnline() ? "Đã lưu và đồng bộ." : "Đã lưu ngoại tuyến, sẽ đồng bộ khi có mạng.");
+                    pop();
+                } else {
+                    Ui.show(error, e);
+                }
+            });
         });
     }
 

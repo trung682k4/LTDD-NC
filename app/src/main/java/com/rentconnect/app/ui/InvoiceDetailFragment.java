@@ -100,13 +100,17 @@ public class InvoiceDetailFragment extends BaseFragment {
 
         visible(R.id.btn_issue, canAdjust);
         click(R.id.btn_issue, b -> {
-            String e = Store.issueInvoice(inv.id, adjustValue(inv, true), Ui.text(v(R.id.reason)));
-            if (e == null) {
-                toast(getString(R.string.s_da_xuat_hoa_don_va_thong_bao_cho_nguoi));
-                pop();
-            } else {
-                Ui.show(error, e);
-            }
+            b.setEnabled(false);
+            Store.issueInvoice(inv.id, adjustValue(inv, true), Ui.text(v(R.id.reason)), e -> {
+                b.setEnabled(true);
+                if (!isAdded()) return;
+                if (e == null) {
+                    toast(getString(R.string.s_da_xuat_hoa_don_va_thong_bao_cho_nguoi));
+                    pop();
+                } else {
+                    Ui.show(error, e);
+                }
+            });
         });
         visible(R.id.btn_pay, inv.status == InvoiceStatus.ISSUED && me.role == Role.TENANT);
         click(R.id.btn_pay, b -> push(BaseFragment.withId(new PayFragment(), inv.id)));
